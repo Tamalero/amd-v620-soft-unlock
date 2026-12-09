@@ -1,4 +1,4 @@
-# AMD Radeon Pro V620 soft unlock — clock & power control in passthrough VMs
+# AMD Radeon Pro V620 soft unlock — clock & power control on Linux
 
 Working core-clock, VRAM-clock and power-limit control on the Radeon Pro V620
 under Linux — **no VBIOS flash, no compute units lost, fully reversible**.
@@ -9,7 +9,8 @@ passed through to a VM: no OverDrive, a fixed ~1825 MHz core pstate, and a
 hard-locked 250 W power cap. LACT, CoreCtrl and raw sysfs all come up empty.
 
 This repo unlocks it by patching **4 bytes** in a dump of the card's own VBIOS
-and handing the patched image to QEMU as a virtual ROM (`romfile=`). Nothing is
+and handing the patched image to QEMU as a virtual ROM (`romfile=`) — or, on
+bare metal, through an ACPI table at boot (verified by users). Nothing is
 written to the physical card.
 
 **Measured result** (PyTorch fp16 4096³ matmul, ROCm):
@@ -23,8 +24,9 @@ written to the physical card.
 These are short (seconds-long) runs that prove the cap is applied. They do
 **not** prove 2650 MHz is a safe sustained setting: see [Warnings](#-warnings).
 
-Plus: power limit adjustable 232–275 W (previously locked at 250), VRAM
-overclockable to 1075 MHz, and LACT works normally.
+Plus: power limit adjustable 232–275 W (previously locked at 250) — or down to
+**170 W** with an optional floor patch (`--power-floor`) — VRAM overclockable to
+1075 MHz, multi-card helper tools, and LACT works normally.
 
 ## Why not the W6800 cross-flash?
 
