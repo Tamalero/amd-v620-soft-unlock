@@ -53,10 +53,13 @@ usage() {
 Usage: v620 [-g <n>] <command>       (${#CARDS[@]} V620 found; default: all)
 
   status                Show clocks, temperature, power, fan-less card temps
-  core <500-2650>       Set core clock soft max in MHz (OverDrive; default 2364)
+  core <500-2650> [force]
+                        Set core clock soft max in MHz (OverDrive; default 2364).
+                        2600+ needs 'force': it can silently collapse memory DPM
   core reset            Restore stock OverDrive clocks
   vram <674-1075>       Set VRAM clock max in MHz (OverDrive; stock 1000)
-  power <232-275>       Set power cap in watts (stock 250)
+  power <watts>         Set power cap in watts, within the range the driver
+                        reports (power1_cap_min..max; 232-275 with the romfile)
   mem <96|456|673|1000> Force memory clock DPM level (MHz)
   mem auto              Return memory clock to automatic management
   low|auto              Force lowest power state / return to automatic
@@ -123,6 +126,11 @@ core)
         ;;
     *)
         [[ "${2:-}" =~ ^[0-9]+$ ]] && [ "$2" -ge 500 ] && [ "$2" -le 2650 ] || usage
+        if [ "$2" -ge 2600 ] && [ "${3:-}" != force ]; then
+            echo "refusing $2 MHz: 2600+ has been seen to silently drop VRAM to 96 MHz under"
+            echo "sustained load (only a GPU reset clears it). Validate long, then: v620 core $2 force"
+            exit 1
+        fi
         do_core() { od_write "s 1 $2" && echo "$TAG core clock soft max: $2 MHz"; }
         each do_core "$@"
         ;;
@@ -134,8 +142,15 @@ vram)
     each do_vram "$@"
     ;;
 power)
-    [[ "${2:-}" =~ ^[0-9]+$ ]] && [ "$2" -ge 232 ] && [ "$2" -le 275 ] || usage
-    do_power() { echo "$(( $2 * 1000000 ))" > "$HW/power1_cap" && echo "$TAG power cap: $2 W"; }
+    [[ "${2:-}" =~ ^[0-9]+$ ]] || usage
+    do_power() {
+        local lo hi
+        lo=$(( $(cat "$HW/power1_cap_min") / 1000000 )); hi=$(( $(cat "$HW/power1_cap_max") / 1000000 ))
+        if [ "$2" -lt "$lo" ] || [ "$2" -gt "$hi" ]; then
+            echo "$TAG: $2 W is outside this card's range $lo-$hi W"; return 1
+        fi
+        echo "$(( $2 * 1000000 ))" > "$HW/power1_cap" && echo "$TAG power cap: $2 W"
+    }
     each do_power "$@"
     ;;
 mem)

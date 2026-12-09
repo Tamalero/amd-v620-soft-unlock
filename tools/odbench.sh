@@ -11,11 +11,25 @@
 # Usage:
 #   ./odbench.sh                 # python3 with torch+ROCm on this machine
 #   ./odbench.sh <container>     # run the benchmark inside a docker container
+#   STEPS="900 1500 2575" ./odbench.sh   # choose the caps (MHz)
+#
+# Default caps stop at the VBIOS default (2364). Caps of 2600+ have been seen
+# to silently collapse memory DPM within seconds to minutes (README Warnings),
+# and in a VM only a GPU reset you may not be able to do clears it — so they
+# need ALLOW_2600=1 as well.
 #
 # Ends with `r` + `c` (VBIOS default clocks). If you pin a soft max at boot
 # (tools/v620-coreclk.service), restart that unit afterwards.
 set -u
 CONTAINER="${1:-}"
+STEPS="${STEPS:-900 1500 2364}"
+for s in $STEPS; do
+    [[ "$s" =~ ^[0-9]+$ ]] && [ "$s" -ge 500 ] && [ "$s" -le 2650 ] || { echo "bad step: $s (500-2650)"; exit 1; }
+    if [ "$s" -ge 2600 ] && [ "${ALLOW_2600:-0}" != 1 ]; then
+        echo "refusing $s MHz: 2600+ can silently collapse memory DPM (see README). Set ALLOW_2600=1 to run it."
+        exit 1
+    fi
+done
 
 CARDS=()
 for c in /sys/class/drm/card[0-9]*; do
@@ -61,9 +75,7 @@ run_at () {
     bench
 }
 
-run_at 900
-run_at 1500
-run_at 2650   # short run only; see README "Warnings" before running 2600+ for long
+for s in $STEPS; do run_at "$s"; done
 od_all r
 echo "restored VBIOS default clocks"
 echo "SMU wedge count (must be 0): $(dmesg | grep -c 'not done with')"

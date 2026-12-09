@@ -124,12 +124,16 @@ full flash dump.
 ```bash
 python3 make_odcaps_rom.py v620_vbios.rom
 # -> writes v620-odcaps.rom
+
+# second card: name the output, or it overwrites the first card's image
+python3 make_odcaps_rom.py v620_vbios-2.rom v620-2-odcaps.rom
 ```
 
 [`make_odcaps_rom.py`](make_odcaps_rom.py) locates the smu11 PowerPlay table by
 signature, sets `overdrive_table.cap[0..3]` (GFXCLK_LIMITS, GFXCLK_CURVE,
-UCLK_LIMITS, POWER_LIMIT) to 1, and fixes the ATOM 8-bit checksum. It asserts
-at every step and refuses inputs it doesn't recognize.
+UCLK_LIMITS, POWER_LIMIT) to 1, and fixes the ATOM 8-bit checksum. It checks
+every step and refuses inputs it doesn't recognize (no option-ROM signature,
+bad checksum, no table or more than one, unexpected cap bytes).
 
 Optional sanity check with [upp](https://github.com/sibradzic/upp):
 `pip install upp && upp -p v620-odcaps.rom dump | grep -A8 "cap:"` — caps 0–3
@@ -246,6 +250,32 @@ lost when the VM reboots.
   found it, it then ran hotter and slower than before the change. After changing
   the cap at runtime, `systemctl restart v620-coreclk.service` and check that
   `OD_SCLK 1:` shows your value again.
+
+## Optional: lower the power floor below 232 W
+
+The 232 W minimum is not a hardware limit. amdgpu computes it from the same
+VBIOS table: `250 W default × (100 − 7) %`, where 7 is the OverDrive
+power-percentage minimum (`sienna_cichlid_init_ppt_limits()`), and it rejects
+any cap below that. The patcher can lower that minimum while it sets the caps:
+
+```bash
+python3 make_odcaps_rom.py --power-floor 170 v620_vbios.rom v620-odcaps.rom
+```
+
+After booting with that ROM, `power1_cap_min` reads 170 and any cap from 170 to
+275 W can be set (`v620 power 170` or LACT). Tested 2026-12 in a passthrough VM,
+under a mixed matmul + VRAM-copy load, against a second card on the normal ROM:
+
+| Cap | Measured draw | Core clock | Junction |
+|-----|---------------|------------|----------|
+| 232 W (normal floor) | 215–231 W | 1850–1970 MHz | up to 79 °C |
+| 200 W | 187–200 W | 1670–1940 MHz | up to 78 °C |
+| 170 W | 159–173 W | 1340–1830 MHz | ~71 °C |
+
+The SMU holds the card to the cap; the memory clock stayed at 1000 MHz, and
+there were no SMU errors. Only a 170 W floor has been tested; the patcher refuses
+values below 125 W. The ROM's default cap is still 250 W, so set your cap
+explicitly (and persist it with LACT).
 
 # Baremetal (no VM) variant — ACPI ATRM override
 
@@ -386,7 +416,8 @@ unsigned modified image is rejected at flash time.
    2600 MHz passed a short test and failed after ~2 min. 2585 MHz held for
    33 min, and the reporter runs 2575. Validate anything above the default under
    **sustained** load, and watch `pp_dpm_mclk` and power draw, not just a quick
-   benchmark.
+   benchmark. `tools/v620` and `tools/odbench.sh` refuse 2600+ unless you
+   explicitly opt in (`v620 core 2650 force`, `ALLOW_2600=1`).
 6. Don't assume the V620 is `card0` / `dri/0`. With other GPUs (or an iGPU) a
    write aimed at `card0` can hit a different card.
 7. You're running the silicon outside AMD's shipped configuration, at your own
@@ -397,7 +428,7 @@ unsigned modified image is rejected at flash time.
 
 | File | Purpose |
 |------|---------|
-| `make_odcaps_rom.py` | The 4-byte + checksum VBIOS patcher |
+| `make_odcaps_rom.py` | The 4-byte + checksum VBIOS patcher; `--power-floor` lowers the 232 W minimum |
 | `tools/v620` | sysfs helper CLI for the unlocked cards: all V620s, or one with `-g` |
 | `tools/v620-coreclk.service` | systemd unit that re-applies the core soft max at boot |
 | `tools/odbench.sh` | TFLOPS-vs-clock-cap verification benchmark |
