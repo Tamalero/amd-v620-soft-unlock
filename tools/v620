@@ -1,32 +1,65 @@
 #!/bin/bash
-# v620 — AMD Radeon Pro V620 control helper (run inside the guest VM)
+# v620 — AMD Radeon Pro V620 control helper (run inside the guest / on the host
+# that has amdgpu bound to the card).
 #
-# Core-clock/power control works via OverDrive ONLY because the VM boots with a
-# patched VBIOS image (hostpci0 romfile=v620-odcaps.rom on the Proxmox host)
-# that enables the OD cap bits in the PowerPlay table. Without that romfile,
-# OD disappears and the core is firmware-fixed. GFX DPM stays refused by the
-# SMU either way, so the sclk *sensor* always reads 0 MHz — use benchmark
-# throughput or power draw to confirm clock changes.
+# Handles every V620 in the machine, found by PCI device id 0x73a1 — never by
+# card index, because card0 is not necessarily a V620 (other GPUs, iGPUs and
+# probe order all shift the numbering). Setting commands apply to every V620
+# unless -g <n> selects one (index in discovery order: 0 = first V620 found).
 #
-# !! NEVER write to pp_features or the pp_table sysfs file on this card —
-# !! both wedge the SMU; recovery requires a full Proxmox HOST reboot (no FLR).
+# Core-clock/power control works via OverDrive ONLY because the card boots with
+# a patched VBIOS image (QEMU romfile= per card, see README) that enables the OD
+# cap bits in the PowerPlay table. Without it, OD disappears and the core is
+# firmware-fixed.
+#
+# Clock readings: an IDLE V620 reports 0 MHz (pp_dpm_sclk shows the sleep level
+# "S: 0Mhz *", freq1_input 0). Under load pp_dpm_sclk, freq1_input and
+# gpu_metrics current_gfxclk all report live values. The OD ceiling is readable
+# at any time from pp_od_clk_voltage.
+#
+# `v620 core|vram|power` writes are LIVE ONLY and are lost on reboot. Persist the
+# power cap with LACT; persist the core soft max with v620-coreclk.service
+# (LACT's CLI cannot set clocks). A live LACT power-limit change also wipes the
+# core soft max — re-apply it afterwards.
+#
+# !! NEVER write to pp_features or the pp_table sysfs file on these cards —
+# !! both wedge the SMU; in a passthrough VM only a HOST reboot recovers it.
 set -euo pipefail
 
-D=/sys/class/drm/card0/device
-PM=/sys/kernel/debug/dri/0/amdgpu_pm_info
-HW=$(ls -d "$D"/hwmon/hwmon* | head -1)
+# Discover V620s (device id 0x73a1), in card-number order
+CARDS=()
+for c in /sys/class/drm/card[0-9]*; do
+    [[ "$c" =~ card[0-9]+$ ]] || continue
+    [ "$(cat "$c/device/device" 2>/dev/null)" = "0x73a1" ] && CARDS+=("$c")
+done
+[ ${#CARDS[@]} -gt 0 ] || { echo "no V620 found"; exit 1; }
+
+TARGETS=("${CARDS[@]}")
+if [ "${1:-}" = "-g" ]; then
+    [[ "${2:-}" =~ ^[0-9]+$ ]] && [ "$2" -lt ${#CARDS[@]} ] || { echo "-g needs 0..$(( ${#CARDS[@]} - 1 ))"; exit 1; }
+    TARGETS=("${CARDS[$2]}")
+    shift 2
+fi
+
+# Per-card paths; call set_card before touching $D/$HW/$PM
+set_card() {
+    D=$1/device
+    HW=$(ls -d "$D"/hwmon/hwmon* | head -1)
+    PM=/sys/kernel/debug/dri/${1##*/card}/amdgpu_pm_info
+}
 
 usage() {
     cat <<EOF
-Usage: v620 <command>
+Usage: v620 [-g <n>] <command>       (${#CARDS[@]} V620 found; default: all)
 
   status                Show clocks, temperature, power, fan-less card temps
-  core <500-2650>       Set core clock soft max in MHz (OverDrive; stock 2364)
+  core <500-2650>       Set core clock soft max in MHz (OverDrive; default 2364)
   core reset            Restore stock OverDrive clocks
   vram <674-1075>       Set VRAM clock max in MHz (OverDrive; stock 1000)
   power <232-275>       Set power cap in watts (stock 250)
   mem <96|456|673|1000> Force memory clock DPM level (MHz)
   mem auto              Return memory clock to automatic management
+  low|auto              Force lowest power state / return to automatic
   profile               List power profiles (current marked *)
   profile <0-6|name>    Set profile: bootup_default 3d_full_screen
                         power_saving video vr compute custom
@@ -37,62 +70,102 @@ EOF
 }
 
 status() {
-    echo "== AMD Radeon Pro V620 =="
-    grep -E "MHz|W \(|mV" "$PM" 2>/dev/null | sed 's/^\s*/  /' || true
-    echo "  Temp:  $(( $(cat "$HW/temp1_input") / 1000 ))°C (edge)  $(( $(cat "$HW/temp2_input" 2>/dev/null || echo 0) / 1000 ))°C (junction)  $(( $(cat "$HW/temp3_input" 2>/dev/null || echo 0) / 1000 ))°C (mem)"
-    echo "  Perf level: $(cat "$D/power_dpm_force_performance_level")"
-    echo "  GPU load:   $(cat "$D/gpu_busy_percent" 2>/dev/null || echo '?')%"
-    echo "  VRAM used:  $(( $(cat "$D/mem_info_vram_used") / 1048576 )) / $(( $(cat "$D/mem_info_vram_total") / 1048576 )) MiB"
-    echo "  Mem clock:  $(grep '\*' "$D/pp_dpm_mclk" | sed 's/.*: //;s/ \*//')"
+    for card in "${TARGETS[@]}"; do
+        set_card "$card"
+        echo "== V620 #$(idx "$card") (${card##*/} @ $(basename "$(readlink "$card"/device)")) =="
+        grep -E "MHz|W \(|mV" "$PM" 2>/dev/null | sed 's/^\s*/  /' || true
+        echo "  Temp:  $(( $(cat "$HW/temp1_input") / 1000 ))°C (edge)  $(( $(cat "$HW/temp2_input" 2>/dev/null || echo 0) / 1000 ))°C (junction)  $(( $(cat "$HW/temp3_input" 2>/dev/null || echo 0) / 1000 ))°C (mem)"
+        echo "  Perf level: $(cat "$D/power_dpm_force_performance_level")"
+        echo "  GPU load:   $(cat "$D/gpu_busy_percent" 2>/dev/null || echo '?')%"
+        echo "  VRAM used:  $(( $(cat "$D/mem_info_vram_used") / 1048576 )) / $(( $(cat "$D/mem_info_vram_total") / 1048576 )) MiB"
+        echo "  Mem clock:  $(grep '\*' "$D/pp_dpm_mclk" | sed 's/.*: //;s/ \*//')"
+    done
+}
+
+idx() {
+    local i
+    for i in "${!CARDS[@]}"; do [ "${CARDS[$i]}" = "$1" ] && { echo "$i"; return; }; done
 }
 
 od_write() {
     echo "$1" > "$D/pp_od_clk_voltage" && echo c > "$D/pp_od_clk_voltage"
 }
 
-case "${1:-}" in
+each() {  # run the rest of the args once per target card, $D/$HW/$PM set
+    local card
+    for card in "${TARGETS[@]}"; do
+        set_card "$card"
+        TAG="V620 #$(idx "$card")"
+        "$@"
+    done
+}
+
+cmd=${1:-}
+case "$cmd" in
 status) status ;;
 levels)
-    echo "-- pp_dpm_sclk (core; sensor always 0Mhz, DPM firmware-refused)"
-    cat "$D/pp_dpm_sclk"
-    echo "-- pp_dpm_mclk (memory)"
-    cat "$D/pp_dpm_mclk"
-    echo "-- pp_od_clk_voltage (OverDrive, needs romfile)"
-    cat "$D/pp_od_clk_voltage"
+    do_levels() {
+        echo "==== $TAG ===="
+        echo "-- pp_dpm_sclk (core; '*' marks the active level)"
+        cat "$D/pp_dpm_sclk"
+        echo "-- pp_dpm_mclk (memory)"
+        cat "$D/pp_dpm_mclk"
+        echo "-- pp_od_clk_voltage (OverDrive, needs romfile)"
+        cat "$D/pp_od_clk_voltage"
+    }
+    each do_levels
     ;;
 core)
     case "${2:-}" in
-    reset) echo r > "$D/pp_od_clk_voltage"; echo c > "$D/pp_od_clk_voltage"; echo "core clocks: stock (max 2364 MHz)" ;;
+    reset)
+        do_core_reset() { echo r > "$D/pp_od_clk_voltage"; echo c > "$D/pp_od_clk_voltage"; echo "$TAG core clocks: VBIOS default (soft max 2364 MHz)"; }
+        each do_core_reset
+        ;;
     *)
         [[ "${2:-}" =~ ^[0-9]+$ ]] && [ "$2" -ge 500 ] && [ "$2" -le 2650 ] || usage
-        od_write "s 1 $2" && echo "core clock soft max: $2 MHz"
+        do_core() { od_write "s 1 $2" && echo "$TAG core clock soft max: $2 MHz"; }
+        each do_core "$@"
         ;;
     esac
     ;;
 vram)
     [[ "${2:-}" =~ ^[0-9]+$ ]] && [ "$2" -ge 674 ] && [ "$2" -le 1075 ] || usage
-    od_write "m 1 $2" && echo "VRAM clock max: $2 MHz"
+    do_vram() { od_write "m 1 $2" && echo "$TAG VRAM clock max: $2 MHz"; }
+    each do_vram "$@"
     ;;
 power)
     [[ "${2:-}" =~ ^[0-9]+$ ]] && [ "$2" -ge 232 ] && [ "$2" -le 275 ] || usage
-    echo "$(( $2 * 1000000 ))" > "$HW/power1_cap" && echo "power cap: $2 W"
+    do_power() { echo "$(( $2 * 1000000 ))" > "$HW/power1_cap" && echo "$TAG power cap: $2 W"; }
+    each do_power "$@"
     ;;
 mem)
     case "${2:-}" in
-    auto) echo auto > "$D/power_dpm_force_performance_level"; echo "memory clock: auto" ;;
+    auto)
+        do_mem_auto() { echo auto > "$D/power_dpm_force_performance_level"; echo "$TAG memory clock: auto"; }
+        each do_mem_auto
+        ;;
     96|456|673|1000)
-        lvl=$(grep -n "${2}Mhz" "$D/pp_dpm_mclk" | cut -d: -f1)
-        [ -n "$lvl" ] || { echo "level ${2}MHz not found"; exit 1; }
-        echo manual > "$D/power_dpm_force_performance_level"
-        echo $((lvl - 1)) > "$D/pp_dpm_mclk"
-        echo "memory clock forced to ${2} MHz (level $((lvl - 1)))"
+        do_mem() {
+            local lvl
+            lvl=$(grep -n "$2Mhz" "$D/pp_dpm_mclk" | cut -d: -f1)
+            [ -n "$lvl" ] || { echo "$TAG: level $2MHz not found"; return 1; }
+            echo manual > "$D/power_dpm_force_performance_level"
+            echo $((lvl - 1)) > "$D/pp_dpm_mclk"
+            echo "$TAG memory clock forced to $2 MHz (level $((lvl - 1)))"
+        }
+        each do_mem "$@"
         ;;
     *) usage ;;
     esac
     ;;
+low|auto)
+    do_perf() { echo "$cmd" > "$D/power_dpm_force_performance_level"; echo "$TAG perf level: $cmd"; }
+    each do_perf
+    ;;
 profile)
     if [ -z "${2:-}" ]; then
-        awk 'NR==1{next} /^ *[0-6] /{print $1, $2}' "$D/pp_power_profile_mode"
+        do_plist() { echo "==== $TAG ===="; awk 'NR==1{next} /^ *[0-6] /{print $1, $2}' "$D/pp_power_profile_mode"; }
+        each do_plist
     else
         case "${2,,}" in
         bootup_default) n=0 ;; 3d_full_screen) n=1 ;; power_saving) n=2 ;;
@@ -101,9 +174,12 @@ profile)
         *) usage ;;
         esac
         # profile writes need manual perf level on smu11
-        echo manual > "$D/power_dpm_force_performance_level"
-        echo "$n" > "$D/pp_power_profile_mode"
-        echo "profile set to $n"
+        do_profile() {
+            echo manual > "$D/power_dpm_force_performance_level"
+            echo "$n" > "$D/pp_power_profile_mode"
+            echo "$TAG profile set to $n"
+        }
+        each do_profile
     fi
     ;;
 watch)

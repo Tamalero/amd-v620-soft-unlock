@@ -1,0 +1,42 @@
+# v620-coreclk.service — re-apply a V620 core-clock soft max at every boot.
+#
+# Install (guest, or the host if amdgpu runs on the metal):
+#   cp tools/v620 /usr/local/bin/v620 && chmod +x /usr/local/bin/v620
+#   cp tools/v620-coreclk.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now v620-coreclk.service
+#
+# Why it exists: an OverDrive clock write (`v620 core`, or raw
+# pp_od_clk_voltage) is live-only and lost on every reboot. LACT persists the
+# power cap and power profile, but its CLI (tested with lact-headless 0.9.1)
+# has no clock subcommand, so the core soft max needs its own unit.
+#
+# Ordering matters: lactd applies its saved settings a few seconds after it
+# starts and resets OD clocks while doing so. This unit waits for that, then
+# retries in case the GPUs or the OD table are not ready yet.
+#
+# ⚠️ A LIVE `lact cli power-limit set` (or a lactd settings reload) also wipes the
+# soft max. After changing the power cap at runtime, run
+#   systemctl restart v620-coreclk.service
+# and confirm `OD_SCLK 1:` in pp_od_clk_voltage shows your value.
+#
+# Picking a value: with the cap at the 232 W floor, a memory-bound load can
+# hold the card on its power limit, so the clock oscillates well below a high
+# soft max. Pinning a value the card can actually hold under YOUR load (2000 MHz
+# here, measured on a memory-bound image-generation workload) gives steady
+# clocks for little throughput cost. Compute-bound loads hold higher clocks.
+# Validate under sustained load, not a short benchmark (see README Warnings).
+
+[Unit]
+Description=V620 core clock soft max (OverDrive, re-applied at boot)
+After=multi-user.target lactd.service
+Wants=lactd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=V620_CORE_MHZ=2000
+ExecStartPre=/bin/sleep 20
+ExecStart=/bin/bash -c 'for i in 1 2 3; do /usr/local/bin/v620 core "$V620_CORE_MHZ" && exit 0; sleep 5; done; exit 1'
+
+[Install]
+WantedBy=multi-user.target
